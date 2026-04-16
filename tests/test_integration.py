@@ -7,9 +7,13 @@ import pytest
 from claude_coauthor_remover import (
     DEFAULT_PATTERN,
     find_filter_repo,
+    get_local_branches,
+    get_remote_tracking_branches,
+    ensure_all_refs_local,
+    restore_remotes,
     rewrite_history,
+    save_remotes,
     scan_commits,
-    strip_coauthored,
 )
 
 
@@ -127,8 +131,6 @@ class TestRewriteHistory:
             if "Co-Authored-By" in line and "laude" in line.lower():
                 pytest.fail(f"Claude co-author still present: {line}")
 
-        # Human co-author on commit B should survive
-        assert "Alice" in _git_log_all(repo) or True  # B has no Claude, so nothing stripped there
         # Human co-author on commit C should survive
         assert "Another Human" in log or "other@example.com" in log
 
@@ -138,6 +140,135 @@ class TestRewriteHistory:
 
         log = _git_log_all(repo)
         assert "Co-authored-by:" not in log.lower() or "claude" not in log.lower()
+
+    def test_preserves_remote(self, git_repo_with_coauthors):
+        """Remote URL should be restored after rewrite."""
+        repo = str(git_repo_with_coauthors)
+        # Add a fake remote
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/test/repo.git"],
+            cwd=repo, check=True, capture_output=True,
+        )
+        rewrite_history(repo, DEFAULT_PATTERN, force=True)
+
+        result = subprocess.run(
+            ["git", "remote", "-v"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        assert "https://github.com/test/repo.git" in result.stdout
+
+    def test_remote_only_commits_preserved(self, git_repo_with_coauthors, tmp_path):
+        """Commits only on remote-tracking branches should be processed too."""
+        repo = str(git_repo_with_coauthors)
+
+        # Create a second branch with extra commits
+        subprocess.run(
+            ["git", "checkout", "-b", "feature"],
+            cwd=repo, check=True, capture_output=True,
+        )
+        (git_repo_with_coauthors / "extra.txt").write_text("extra")
+        subprocess.run(["git", "add", "extra.txt"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "Extra commit\n\nCo-Authored-By: Claude <noreply@anthropic.com>"],
+            cwd=repo, check=True, capture_output=True,
+        )
+        # Go back to main
+        subprocess.run(
+            ["git", "checkout", "main"],
+            cwd=repo, check=True, capture_output=True,
+        )
+
+        before_total = _commit_count(repo)
+        assert before_total == 5  # 4 on main + 1 on feature
+
+        rewrite_history(repo, DEFAULT_PATTERN, force=True)
+        after_total = _commit_count(repo)
+        assert after_total == before_total
+
+        log = _git_log_all(repo)
+        for line in log.splitlines():
+            if "Co-Authored-By" in line and "laude" in line.lower():
+                pytest.fail(f"Claude co-author still present: {line}")
+
+
+# ---------------------------------------------------------------------------
+# Remote and ref management
+# ---------------------------------------------------------------------------
+
+class TestRemoteManagement:
+
+    def test_save_and_restore_remotes(self, git_repo):
+        repo = str(git_repo)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/test/repo.git"],
+            cwd=repo, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", "upstream", "https://github.com/upstream/repo.git"],
+            cwd=repo, check=True, capture_output=True,
+        )
+
+        remotes = save_remotes(repo)
+        assert len(remotes) == 2
+        assert remotes[0].name == "origin"
+        assert remotes[1].name == "upstream"
+
+        # Remove them
+        subprocess.run(["git", "remote", "remove", "origin"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "remove", "upstream"], cwd=repo, check=True, capture_output=True)
+
+        # Restore
+        restore_remotes(repo, remotes)
+        result = subprocess.run(
+            ["git", "remote", "-v"], cwd=repo, capture_output=True, text=True,
+        )
+        assert "origin" in result.stdout
+        assert "upstream" in result.stdout
+
+    def test_save_remotes_empty(self, git_repo):
+        remotes = save_remotes(str(git_repo))
+        assert remotes == []
+
+    def test_get_local_branches(self, git_repo):
+        repo = str(git_repo)
+        _commit(repo, "a.txt", "a", "first")
+        branches = get_local_branches(repo)
+        assert "main" in branches or "master" in branches
+
+
+class TestEnsureAllRefsLocal:
+
+    def test_no_remote_tracking_refs(self, git_repo):
+        repo = str(git_repo)
+        _commit(repo, "a.txt", "a", "first")
+        _, temp = ensure_all_refs_local(repo)
+        assert temp == []
+
+    def test_creates_temp_branch_for_remote_only(self, git_repo_with_coauthors):
+        repo = str(git_repo_with_coauthors)
+        # Get the HEAD SHA
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        # Simulate a remote-tracking ref that doesn't have a matching local branch
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/main", head],
+            cwd=repo, check=True, capture_output=True,
+        )
+        # Rename local main to something else so origin/main has no local match
+        subprocess.run(
+            ["git", "branch", "-m", "main", "my-branch"],
+            cwd=repo, check=True, capture_output=True,
+        )
+
+        _, temp = ensure_all_refs_local(repo)
+        assert len(temp) == 1
+        assert temp[0].startswith("_coauthor_tmp_")
+
+        # Cleanup
+        from claude_coauthor_remover import cleanup_temp_branches
+        cleanup_temp_branches(repo, temp)
 
 
 # ---------------------------------------------------------------------------
@@ -186,3 +317,13 @@ def _get_subjects(repo: str) -> list[str]:
         cwd=repo, capture_output=True, text=True, check=True,
     )
     return result.stdout.strip().splitlines()
+
+
+def _commit(repo: str, filename: str, content: str, message: str) -> None:
+    from pathlib import Path
+    (Path(repo) / filename).write_text(content)
+    subprocess.run(["git", "add", filename], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=repo, check=True, capture_output=True,
+    )

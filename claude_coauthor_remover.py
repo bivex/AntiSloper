@@ -43,7 +43,7 @@ def strip_coauthored(text: str, pattern: re.Pattern[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Infrastructure: git
+# Infrastructure: git helpers
 # ---------------------------------------------------------------------------
 
 def git(*args: str, cwd: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -65,7 +65,6 @@ def find_filter_repo() -> str:
     venv_bin = Path(__file__).parent / ".venv" / "bin" / "git-filter-repo"
     if venv_bin.exists():
         return str(venv_bin)
-    # Check system PATH
     result = subprocess.run(
         ["which", "git-filter-repo"],
         capture_output=True, text=True,
@@ -73,6 +72,99 @@ def find_filter_repo() -> str:
     if result.returncode == 0:
         return result.stdout.strip()
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure: remote and ref management
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Remote:
+    name: str
+    url: str
+
+
+def save_remotes(repo_path: str) -> list[Remote]:
+    """Save all remote names and URLs."""
+    result = git("remote", "-v", cwd=repo_path, check=False)
+    if result.returncode != 0:
+        return []
+    remotes: list[Remote] = []
+    seen: set[str] = set()
+    for line in result.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] not in seen:
+            seen.add(parts[0])
+            remotes.append(Remote(name=parts[0], url=parts[1]))
+    return remotes
+
+
+def restore_remotes(repo_path: str, remotes: list[Remote]) -> None:
+    """Re-add remotes that git-filter-repo removed."""
+    for remote in remotes:
+        git("remote", "add", remote.name, remote.url, cwd=repo_path, check=False)
+
+
+def get_local_branches(repo_path: str) -> list[str]:
+    result = git("branch", "--format=%(refname:short)", cwd=repo_path, check=True)
+    return [b.strip() for b in result.stdout.strip().splitlines() if b.strip()]
+
+
+def get_remote_tracking_branches(repo_path: str) -> dict[str, str]:
+    """Return {remote/branch -> sha} for all remote-tracking refs."""
+    result = git(
+        "for-each-ref", "--format=%(refname:short) %(objectname)",
+        "refs/remotes/", cwd=repo_path, check=False,
+    )
+    branches: dict[str, str] = {}
+    for line in result.stdout.strip().splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2:
+            branches[parts[0]] = parts[1]
+    return branches
+
+
+def get_current_branch(repo_path: str) -> str:
+    result = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo_path, check=True)
+    return result.stdout.strip()
+
+
+def ensure_all_refs_local(repo_path: str) -> tuple[str, list[str]]:
+    """Create local branches for any remote-only commit graphs.
+
+    git-filter-repo with --force removes remotes BEFORE processing,
+    which can drop commits that only exist on remote-tracking refs.
+
+    Solution: create a temporary local branch pointing at each
+    remote-tracking ref so filter-repo sees those commits.
+
+    Returns (original_branch, list_of_temp_branches_created).
+    """
+    current = get_current_branch(repo_path)
+    local_branches = set(get_local_branches(repo_path))
+    remote_branches = get_remote_tracking_branches(repo_path)
+
+    temp_branches: list[str] = []
+    for remote_ref, sha in remote_branches.items():
+        # e.g. "origin/main" -> check if "main" already exists locally
+        local_name = remote_ref.split("/", 1)[-1] if "/" in remote_ref else remote_ref
+
+        if local_name in local_branches:
+            # Local branch already exists — skip
+            continue
+
+        # Create temp local branch at the remote-tracking SHA
+        branch_name = f"_coauthor_tmp_{local_name}"
+        git("branch", branch_name, sha, cwd=repo_path, check=False)
+        temp_branches.append(branch_name)
+
+    return current, temp_branches
+
+
+def cleanup_temp_branches(repo_path: str, temp_branches: list[str]) -> None:
+    """Remove temporary branches created by ensure_all_refs_local."""
+    for branch in temp_branches:
+        git("branch", "-D", branch, cwd=repo_path, check=False)
 
 
 # ---------------------------------------------------------------------------
@@ -125,9 +217,16 @@ def rewrite_history(repo_path: str, pattern: re.Pattern[str], force: bool) -> No
         )
         sys.exit(1)
 
-    # git-filter-repo --message-callback: receives bytes, must return bytes
-    # Callback body must end with a return statement
-    # Build a bytes regex for line-by-line filtering
+    # 1. Save remotes (git-filter-repo will remove them)
+    remotes = save_remotes(repo_path)
+
+    # 2. Ensure all remote-tracking commits have local branches
+    #    so filter-repo processes the full graph
+    current_branch, temp_branches = ensure_all_refs_local(repo_path)
+    if temp_branches:
+        print(f"Preserving {len(temp_branches)} remote-only branch(es) for full rewrite")
+
+    # 3. Build filter expression
     byte_pat = pattern.pattern.replace("(?i)", "").replace("\\n", "").encode()
     expr = (
         f'return b"\\n".join('
@@ -137,8 +236,6 @@ def rewrite_history(repo_path: str, pattern: re.Pattern[str], force: bool) -> No
     )
 
     cmd = [filter_repo, "--message-callback", expr, "--force"]
-    if force:
-        cmd.append("--force")
 
     env = os.environ.copy()
     result = subprocess.run(
@@ -148,6 +245,12 @@ def rewrite_history(repo_path: str, pattern: re.Pattern[str], force: bool) -> No
         text=True,
         env=env,
     )
+
+    # 4. Restore remotes regardless of outcome
+    restore_remotes(repo_path, remotes)
+
+    # 5. Clean up temp branches
+    cleanup_temp_branches(repo_path, temp_branches)
 
     if result.returncode != 0:
         print(f"git-filter-repo error:\n{result.stderr}", file=sys.stderr)
